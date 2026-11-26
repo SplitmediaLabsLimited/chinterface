@@ -4,6 +4,32 @@ Track notable changes here by date. Newest entries first.
 
 ---
 
+## 2026-11-26
+
+### Kick incoming chat and diagnostics (`3.0.19`, unpublished)
+
+- Restore Kick chat receiving after the old public Pusher application was
+  retired ([Broadcaster #818](https://github.com/SplitmediaLabsLimited/Broadcaster/issues/818)).
+  Discover the current public key/cluster from Kick's realtime endpoint on
+  connection/reconnection, with a verified public fallback for discovery failures
+  and compatible explicit key/cluster overrides. No new OAuth secret or scope.
+- Wait for the selected chatroom's subscription acknowledgement before reporting
+  connected. Preserve terminal Pusher error/close reasons, suppress unchanged
+  terminal retries, and retain backoff/resubscription for recoverable failures.
+- Bound lookup/discovery, handshake and subscription waits; cancel pending work,
+  socket callbacks and retry timers on disconnect so late results cannot revive
+  a disposed source.
+- Add correlated Kick stage/message/error/recovery diagnostics, visible through
+  Kick Chat Viewer's existing logging adapter. Redact credentials, omit message
+  bodies, and isolate diagnostic and consumer-callback failures from transport.
+- Add built-package connection/diagnostic regression coverage to `yarn test:kick`.
+  Document scoped-package usage, configuration, logs and Nico's local-build test.
+- Live protocol check on 26 November 2026: old key rejected with `4001`; discovered
+  configuration acknowledged `chatrooms.99315885.v2`. Full live viewer delivery
+  remains pending Nico's manual test; this package is not published yet.
+
+---
+
 ## 2026-10-20
 
 ### Token refresh events (`3.0.18`)

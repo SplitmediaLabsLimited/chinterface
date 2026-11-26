@@ -7,10 +7,12 @@
 
 import axios from 'redaxios';
 import Interface from './interface';
-import log from '../utils/logger';
+import { traceKick, safeKickText } from '../utils/kick-diagnostics';
 import {
   CHAT_MESSAGE_EVENT,
+  DEFAULT_PUSHER_CLUSTER,
   DEFAULT_PUSHER_KEY,
+  KICK_REALTIME_CONFIG,
   KICK_API_BASE,
   KICK_CHANNEL_LOOKUP,
   buildPusherUrl,
@@ -19,12 +21,8 @@ import {
   parsePusherFrame,
   replaceEmoteTokens,
 } from '../utils/kick-pusher';
-import {
-  needsTokenRefresh,
-  normalizeAuthError,
-} from '../utils/token-refresh';
+import { needsTokenRefresh, normalizeAuthError } from '../utils/token-refresh';
 
-const LOG_SCOPE = 'KICK';
 const MAX_MESSAGE_LENGTH = 500;
 
 class Kick extends Interface {
@@ -40,6 +38,9 @@ class Kick extends Interface {
     this.reconnectTimer = null;
     this.connectPromise = null;
     this.intentionalDisconnect = false;
+    this.connectionAttempt = null;
+    this.attemptSequence = 0;
+    this.diagnosticCounts = {};
 
     this.required = [];
     this.setConfig({
@@ -47,9 +48,10 @@ class Kick extends Interface {
       reconnect: true,
       formatMessages: true,
       sendAs: 'user',
+      connectionTimeout: 15000,
     });
 
-    log.trace(LOG_SCOPE, 'CONSTRUCTED', {
+    this.trace('CONSTRUCTED', {
       parseEmoticon: true,
       reconnect: true,
       formatMessages: true,
@@ -65,156 +67,453 @@ class Kick extends Interface {
    * @return {Promise}
    */
   connect() {
-    if (this.isConnected) {
-      return Promise.resolve();
-    }
-
-    if (this.connectPromise) {
-      return this.connectPromise;
-    }
-
-    const chatroomId = this.getConfig('chatroomId');
-    const channel = this.getConfig('channel');
-
-    if (!chatroomId && !channel) {
-      log.trace(LOG_SCOPE, 'CONNECT FAILED', {
+    if (this.isConnected) return Promise.resolve();
+    if (this.connectPromise) return this.connectPromise;
+    if (!this.getConfig('chatroomId') && !this.getConfig('channel')) {
+      this.trace('CONNECT FAILED', {
         reason: 'chatroomId or channel is required',
       });
       return Promise.reject(new Error('Required config options not set.'));
     }
-
+    this.clearReconnectTimer();
     this.intentionalDisconnect = false;
-    this.connectPromise = this.openPusher()
-      .then(() => {
-        this.resetReconnect();
-      })
-      .finally(() => {
-        this.connectPromise = null;
-      });
-
-    return this.connectPromise;
+    const pending = this.startAttempt().finally(() => {
+      if (this.connectPromise === pending) this.connectPromise = null;
+    });
+    this.connectPromise = pending;
+    return pending;
   }
 
-  /**
-   * @return {Promise}
-   */
-  async openPusher() {
-    const chatroomId = await this.resolveChatroomId();
-    const pusherKey = this.getConfig('pusherKey', DEFAULT_PUSHER_KEY);
-    const url = buildPusherUrl(pusherKey);
-
-    if (typeof WebSocket === 'undefined') {
-      throw new Error('WebSocket is not available in this environment.');
+  /** Keep viewer startup alive across recoverable failures until subscribed or disposed. */
+  async startAttempt() {
+    while (!this.intentionalDisconnect) {
+      const attempt = {
+        id: ++this.attemptSequence,
+        started: Date.now(),
+        stage: 'lookup',
+        cancelled: false,
+      };
+      this.connectionAttempt = attempt;
+      this.diagnosticCounts = {};
+      const cancelled = new Promise((resolve, reject) => {
+        attempt.cancel = reject;
+      });
+      let succeeded = false;
+      let result;
+      try {
+        result = await Promise.race([this.openPusher(attempt), cancelled]);
+        succeeded = true;
+      } catch (error) {
+        if (!this.isCurrent(attempt) || !this.connectionFailed(error, false))
+          throw error;
+        // A rejected startup makes the viewer dispose this service. Keep startup
+        // pending through recoverable retries without accumulating promise chains.
+        await new Promise((resolve, reject) => {
+          attempt.cancel = reject;
+          this.scheduleReconnect(resolve);
+        });
+        if (!this.shouldReconnect) {
+          this.trace('RECONNECT SUPPRESSED', {
+            code: error.code,
+            reason: 'Reconnect disabled during backoff',
+          });
+          throw error;
+        }
+      }
+      if (succeeded) return result;
     }
+    throw new Error('Kick connection cancelled.');
+  }
 
-    log.trace(LOG_SCOPE, 'CONNECT', {
-      channel: this.getConfig('channel'),
-      chatroomId,
-      pusherKey,
-      reconnect: this.shouldReconnect,
+  /** Correlate Kick diagnostics without depending on the consumer's log sink. */
+  trace(event, detail) {
+    if (event === 'FRAME ERROR' || event === 'MESSAGE ERROR') {
+      const occurrences = (this.diagnosticCounts[event] || 0) + 1;
+      this.diagnosticCounts[event] = occurrences;
+      if (occurrences !== 1 && occurrences % 100 !== 0) return;
+      detail = { ...detail, occurrences };
+    }
+    traceKick(this, event, detail);
+  }
+
+  /** Ignore callbacks/results from disposed or superseded connections. */
+  isCurrent(attempt) {
+    return (
+      !!attempt &&
+      this.connectionAttempt === attempt &&
+      !attempt.cancelled &&
+      !this.intentionalDisconnect
+    );
+  }
+
+  /** A consumer callback must not interrupt socket cleanup or subscription readiness. */
+  emit(event, data = {}) {
+    try {
+      super.emit(event, data);
+    } catch (error) {
+      this.trace('LISTENER ERROR', {
+        event,
+        reason: 'Consumer callback threw',
+      });
+    }
+  }
+
+  /** Apply Kick-only retry policy; Pusher failures are not OAuth token expiry. */
+  connectionFailed(error, schedule = true) {
+    const attempt = this.connectionAttempt;
+    if (!this.isCurrent(attempt)) return false;
+    this.trace('CONNECT ERROR', {
+      code: error.code,
+      status: error.status,
+      reason: error.message,
+      retryable: error.retryable !== false,
     });
+    this.emit('error', error);
+    if (!this.isCurrent(attempt)) return false;
+    if (this.shouldReconnect && error.retryable !== false) {
+      if (schedule) this.scheduleReconnect();
+      return true;
+    }
+    this.trace('RECONNECT SUPPRESSED', {
+      code: error.code,
+      retryable: error.retryable !== false,
+    });
+    return false;
+  }
 
+  /** Discover the public Pusher credentials instead of retrying a retired app key. */
+  async resolvePusherConfig(attempt) {
+    const override = this.getConfig('pusherKey');
+    if (override)
+      return {
+        key: override,
+        cluster: this.getConfig('pusherCluster', DEFAULT_PUSHER_CLUSTER),
+      };
+    attempt.stage = 'discovery';
+    this.trace('DISCOVERY START');
+    let json;
+    try {
+      json = await this.fetchJson(
+        KICK_REALTIME_CONFIG,
+        {
+          method: 'POST',
+          credentials: 'omit',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({
+            client: {
+              id: `chinterface-${Date.now()}-${
+                attempt.id
+              }-${Math.random().toString(16).slice(2)}`,
+              type: 'web',
+            },
+            capabilities: { accepted_providers: [{ provider: 'pusher' }] },
+          }),
+        },
+        attempt
+      );
+    } catch (error) {
+      if (!this.isCurrent(attempt)) throw error;
+      // Some browser origins cannot read Kick's discovery endpoint (CORS).
+      this.trace('DISCOVERY ERROR', {
+        reason: error.message,
+        status: error.status,
+        usingFallback: true,
+      });
+      return {
+        key: DEFAULT_PUSHER_KEY,
+        cluster: this.getConfig('pusherCluster', DEFAULT_PUSHER_CLUSTER),
+      };
+    }
+    const connections = json && json.data && json.data.connections;
+    const connection =
+      Array.isArray(connections) &&
+      connections.find((item) => item && item.provider === 'pusher');
+    const credentials = connection && connection.credentials;
+    if (
+      !credentials ||
+      typeof credentials.app_key !== 'string' ||
+      typeof credentials.cluster !== 'string'
+    ) {
+      const error = new Error(
+        'Kick did not offer valid public Pusher credentials.'
+      );
+      error.retryable = false;
+      throw error;
+    }
+    this.trace('DISCOVERY DONE', {
+      provider: 'pusher',
+      cluster: credentials.cluster,
+    });
+    return {
+      key: credentials.app_key,
+      cluster: this.getConfig('pusherCluster', credentials.cluster),
+    };
+  }
+
+  /** Bound HTTP and JSON decoding, abort on disposal, and never log response bodies. */
+  async fetchJson(url, options = {}, attempt = this.connectionAttempt) {
+    const controller =
+      typeof AbortController !== 'undefined' ? new AbortController() : null;
+    let timer;
+    let active = true;
+    const deadline = new Promise((resolve, reject) => {
+      const abort = () => {
+        if (controller) controller.abort();
+        reject(new Error('Kick request cancelled.'));
+      };
+      if (attempt) attempt.abort = abort;
+      timer = setTimeout(() => {
+        if (controller) controller.abort();
+        reject(new Error('Kick request timed out.'));
+      }, this.getConfig('connectionTimeout', 15000));
+    });
+    try {
+      return await Promise.race([
+        deadline,
+        (async () => {
+          const response = await fetch(url, {
+            ...options,
+            ...(controller ? { signal: controller.signal } : {}),
+          });
+          if (!active || (attempt && !this.isCurrent(attempt)))
+            throw new Error('Kick request cancelled.');
+          this.trace('HTTP RESPONSE', { status: response.status });
+          if (!response.ok) {
+            const error = new Error(`Kick HTTP ${response.status}.`);
+            error.status = response.status;
+            error.retryable =
+              response.status === 408 ||
+              response.status === 429 ||
+              response.status >= 500;
+            throw error;
+          }
+          try {
+            return await response.json();
+          } catch (error) {
+            // JSON parsers can include private response-body excerpts in their errors.
+            const failure = new Error(
+              `Kick response JSON decoding failed (HTTP ${response.status}).`
+            );
+            failure.status = response.status;
+            throw failure;
+          }
+        })(),
+      ]);
+    } finally {
+      active = false;
+      clearTimeout(timer);
+      if (attempt) attempt.abort = null;
+    }
+  }
+
+  /** Resolve after subscription acknowledgement, rather than TCP/WebSocket open. */
+  async openPusher(attempt = this.connectionAttempt) {
+    const chatroomId = await this.resolveChatroomId();
+    if (!this.isCurrent(attempt)) return;
+    const config = await this.resolvePusherConfig(attempt);
+    if (!this.isCurrent(attempt)) return;
+    let url;
+    try {
+      url = buildPusherUrl(config.key, config.cluster);
+    } catch (error) {
+      error.retryable = false;
+      throw error;
+    }
+    if (typeof WebSocket === 'undefined') {
+      const error = new Error(
+        'WebSocket is not available in this environment.'
+      );
+      error.retryable = false;
+      throw error;
+    }
+    attempt.stage = 'socket';
+    this.trace('CONNECT', {
+      chatroomId,
+      cluster: config.cluster,
+      host: `ws-${config.cluster}.pusher.com`,
+    });
     return new Promise((resolve, reject) => {
       let settled = false;
+      let failed = false;
+      let timer;
+      let socketErrorTimer;
+      let socketErrored = false;
       const socket = new WebSocket(url);
       this.socket = socket;
-
-      const finish = (err) => {
-        if (settled) {
-          return;
-        }
-
-        settled = true;
-
-        if (err) {
-          reject(err);
-          return;
-        }
-
-        resolve();
+      const channel = `chatrooms.${chatroomId}.v2`;
+      const fail = (error) => {
+        if (!this.isCurrent(attempt) || failed) return;
+        failed = true;
+        const wasConnected = this.connected;
+        this.closeSocket();
+        if (!settled) {
+          settled = true;
+          reject(error);
+        } else this.connectionFailed(error);
+        if (wasConnected) this.emit('disconnected');
       };
-
+      attempt.close = () => {
+        clearTimeout(timer);
+        clearTimeout(socketErrorTimer);
+        socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
+        try {
+          socket.close();
+        } catch (error) {
+          this.trace('SOCKET CLOSE ERROR', { reason: 'Socket close failed' });
+        }
+      };
+      const armTimeout = () => {
+        clearTimeout(timer);
+        timer = setTimeout(
+          () => fail(new Error(`Kick ${attempt.stage} timed out.`)),
+          this.getConfig('connectionTimeout', 15000)
+        );
+      };
+      armTimeout();
       socket.onopen = () => {
-        log.trace(LOG_SCOPE, 'SOCKET OPEN', { chatroomId });
+        if (!this.isCurrent(attempt) || failed) return;
+        attempt.stage = 'handshake';
+        this.trace('SOCKET OPEN', { chatroomId });
+        armTimeout();
       };
-
       socket.onmessage = (event) => {
+        if (!this.isCurrent(attempt) || failed || socketErrored) return;
         const frame = parsePusherFrame(event && event.data);
-
+        if (frame.event === 'pusher:connection_established') {
+          if (attempt.stage === 'subscription' || this.connected) return;
+          attempt.stage = 'subscription';
+          this.trace('HANDSHAKE DONE');
+          if (
+            !this.sendPusher({ event: 'pusher:subscribe', data: { channel } })
+          ) {
+            fail(new Error('Kick subscription request could not be sent.'));
+            return;
+          }
+          this.trace('SUBSCRIBE', { chatroomId });
+          armTimeout();
+          return;
+        }
+        if (
+          frame.event === 'pusher:error' ||
+          frame.event === 'pusher:subscription_error'
+        ) {
+          const code = frame.data && frame.data.code;
+          const error = new Error(
+            safeKickText(
+              this,
+              frame.data && frame.data.message,
+              'Kick Pusher protocol error.'
+            )
+          );
+          error.code = typeof code === 'number' ? code : undefined;
+          error.retryable =
+            !(code >= 4000 && code < 4100) &&
+            frame.event !== 'pusher:subscription_error';
+          fail(error);
+          return;
+        }
+        if (frame.event === 'pusher_internal:subscription_succeeded') {
+          if (
+            frame.channel !== channel ||
+            attempt.stage !== 'subscription' ||
+            settled
+          )
+            return;
+          settled = true;
+          clearTimeout(timer);
+          attempt.stage = 'ready';
+          this.connected = true;
+          this.resetReconnect();
+          this.trace('CONNECTED', { chatroomId });
+          resolve();
+          this.emit('connected');
+          return;
+        }
         if (frame.event === 'pusher:ping') {
           this.sendPusher({ event: 'pusher:pong', data: {} });
           return;
         }
-
-        if (frame.event === 'pusher:connection_established') {
-          this.sendPusher({
-            event: 'pusher:subscribe',
-            data: {
-              channel: `chatrooms.${chatroomId}.v2`,
-            },
+        if (!frame.event) {
+          this.trace('FRAME ERROR', {
+            reason: 'Malformed frame or missing event',
           });
-          this.connected = true;
-          this.emit('connected');
-          log.trace(LOG_SCOPE, 'CONNECTED', { chatroomId });
-          finish();
           return;
         }
-
-        this.handlePusherFrame(event && event.data);
+        if (this.connected && (!frame.channel || frame.channel === channel))
+          this.handlePusherFrame(event && event.data);
       };
-
       socket.onerror = () => {
-        log.trace(LOG_SCOPE, 'SOCKET ERROR', { chatroomId });
-      };
-
-      socket.onclose = (event) => {
-        const wasConnected = this.connected;
-        this.connected = false;
-        this.socket = null;
-
-        log.trace(LOG_SCOPE, 'DISCONNECTED', {
-          chatroomId,
-          wasConnected,
-          code: event && event.code,
-          reason: (event && event.reason) || null,
-          intentional: this.intentionalDisconnect,
+        if (!this.isCurrent(attempt) || failed || socketErrored) return;
+        socketErrored = true;
+        this.trace('SOCKET ERROR', {
+          reason: 'WebSocket error; waiting briefly for close details',
         });
-
-        if (!settled) {
-          finish(new Error('Kick Pusher connection closed before it was established.'));
-        }
-
-        if (!this.intentionalDisconnect && this.shouldReconnect) {
-          this.scheduleReconnect();
-        }
+        // Browsers normally deliver close immediately after error. Preserve its code/reason,
+        // but settle even for implementations that never send the matching close event.
+        clearTimeout(timer);
+        socketErrorTimer = setTimeout(
+          () =>
+            fail(new Error('Kick WebSocket error; no close details received.')),
+          250
+        );
+      };
+      socket.onclose = (event) => {
+        if (!this.isCurrent(attempt) || failed) return;
+        const code = event && event.code;
+        const reason = safeKickText(
+          this,
+          event && event.reason,
+          'Kick socket closed.'
+        );
+        this.trace('DISCONNECTED', {
+          chatroomId,
+          wasConnected: this.connected,
+          code,
+          reason,
+          intentional: false,
+        });
+        const error = new Error(
+          `Kick socket closed (${code || 'unknown'}): ${reason}`
+        );
+        error.code = code;
+        error.retryable = !(code >= 4000 && code < 4100);
+        fail(error);
       };
     });
   }
 
-  /**
-   * Disconnects the Interface from its data source.
-   */
+  /** Detach callbacks first so a stale close cannot erase a replacement socket. */
+  closeSocket() {
+    const attempt = this.connectionAttempt;
+    if (attempt && attempt.close) {
+      attempt.close();
+      attempt.close = null;
+    }
+    this.socket = null;
+    this.connected = false;
+  }
+
+  /** Cancel all pending startup work and prevent automatic reconnection. */
   disconnect() {
-    log.trace(LOG_SCOPE, 'DISCONNECT', {
-      channel: this.getConfig('channel'),
-      chatroomId: this.getConfig('chatroomId'),
+    this.trace('DISCONNECT', {
       wasConnected: this.connected,
       hadSocket: this.socket !== null,
     });
-
     this.intentionalDisconnect = true;
     this.clearReconnectTimer();
-
-    if (this.socket) {
-      try {
-        this.socket.close();
-      } catch (err) {
-        // Ignore close errors from an already-closing socket.
-      }
+    const attempt = this.connectionAttempt;
+    this.closeSocket();
+    if (attempt) {
+      attempt.cancelled = true;
+      if (attempt.abort) attempt.abort();
+      if (attempt.cancel)
+        attempt.cancel(new Error('Kick connection cancelled.'));
     }
-
-    this.socket = null;
-    this.connected = false;
+    this.connectPromise = null;
+    this.connectionAttempt = null;
   }
 
   /**
@@ -232,17 +531,17 @@ class Kick extends Interface {
     const userId = this.getConfig('userId');
 
     if (!accessToken) {
-      log.trace(LOG_SCOPE, 'SEND FAILED', { reason: 'accessToken not set' });
+      this.trace('SEND FAILED', { reason: 'accessToken not set' });
       throw new Error('accessToken not set.');
     }
 
     if (!content.trim()) {
-      log.trace(LOG_SCOPE, 'SEND FAILED', { reason: 'empty message' });
+      this.trace('SEND FAILED', { reason: 'empty message' });
       throw new Error('Message is empty.');
     }
 
     if (content.length > MAX_MESSAGE_LENGTH) {
-      log.trace(LOG_SCOPE, 'SEND FAILED', {
+      this.trace('SEND FAILED', {
         reason: 'message too long',
         messageLength: content.length,
       });
@@ -256,14 +555,14 @@ class Kick extends Interface {
 
     if (type === 'user') {
       if (!userId) {
-        log.trace(LOG_SCOPE, 'SEND FAILED', { reason: 'userId not set' });
+        this.trace('SEND FAILED', { reason: 'userId not set' });
         throw new Error('userId is not set.');
       }
 
       body.broadcaster_user_id = Number(userId);
     }
 
-    log.trace(LOG_SCOPE, 'SEND', {
+    this.trace('SEND', {
       type,
       userId: userId || null,
       messageLength: content.length,
@@ -271,12 +570,13 @@ class Kick extends Interface {
 
     try {
       const result = await this.api('post', 'public/v1/chat', body);
-      log.trace(LOG_SCOPE, 'SEND DONE', {
-        isSent: result && result.data && result.data.data && result.data.data.is_sent,
+      this.trace('SEND DONE', {
+        isSent:
+          result && result.data && result.data.data && result.data.data.is_sent,
       });
       return result;
     } catch (err) {
-      log.trace(LOG_SCOPE, 'SEND ERROR', {
+      this.trace('SEND ERROR', {
         error: {
           name: err && err.name ? err.name : 'Error',
           message: err && err.message ? err.message : String(err),
@@ -296,7 +596,7 @@ class Kick extends Interface {
     super.on(evnt, callback);
 
     if (evnt === 'message') {
-      log.trace(LOG_SCOPE, 'LISTENER ADD', {
+      this.trace('LISTENER ADD', {
         event: evnt,
         channel: this.getConfig('channel'),
       });
@@ -312,7 +612,7 @@ class Kick extends Interface {
     super.destroy(evnt);
 
     if (evnt === 'message') {
-      log.trace(LOG_SCOPE, 'LISTENER REMOVE', {
+      this.trace('LISTENER REMOVE', {
         event: evnt,
         channel: this.getConfig('channel'),
       });
@@ -329,6 +629,7 @@ class Kick extends Interface {
     const frame = parsePusherFrame(raw);
 
     if (!frame.event) {
+      this.trace('FRAME ERROR', { reason: 'Malformed frame or missing event' });
       return;
     }
 
@@ -341,10 +642,21 @@ class Kick extends Interface {
       return;
     }
 
+    this.trace('FRAME RECEIVED', {
+      event: /^[A-Za-z0-9_\\:.-]{1,100}$/.test(frame.event)
+        ? frame.event
+        : 'unknown',
+    });
     this.dispatchClientOn(frame.event, frame.data);
 
     if (frame.event === CHAT_MESSAGE_EVENT) {
-      this.parseMessage(frame.data);
+      try {
+        this.parseMessage(frame.data);
+      } catch (error) {
+        this.trace('MESSAGE ERROR', {
+          reason: 'Kick chat message parsing failed',
+        });
+      }
     }
   }
 
@@ -354,6 +666,19 @@ class Kick extends Interface {
    * @param {object} data
    */
   parseMessage(data) {
+    if (
+      !data ||
+      typeof data !== 'object' ||
+      typeof data.content !== 'string' ||
+      !data.sender ||
+      (typeof data.sender.username !== 'string' &&
+        typeof data.sender.slug !== 'string')
+    ) {
+      this.trace('MESSAGE ERROR', {
+        reason: 'Invalid Kick chat message shape',
+      });
+      return;
+    }
     const formatMessages = this.getConfig('formatMessages');
     const fields = extractChatFields(data);
     let body = this.filterXSS(fields.content);
@@ -386,27 +711,9 @@ class Kick extends Interface {
       },
     };
 
-    log.trace(LOG_SCOPE, 'EMIT MESSAGE', {
-      username: payload.username,
-      mod: payload.extra.mod,
-      broadcaster: payload.extra.broadcaster,
-      subscriber: payload.extra.subscriber,
-      level: payload.extra.level,
-      badges: payload.extra.badges,
-      kickBadges: (fields.kickBadges || []).map((badge) =>
-        typeof badge === 'string'
-          ? badge
-          : {
-              type: badge && (badge.type || badge.name),
-              count: badge && badge.count,
-            }
-      ),
-      kickBadgesV2: (fields.kickBadgesV2 || []).map((badge) => ({
-        name: badge && (badge.name || badge.type),
-        selected: badge && badge.selected,
-        level: badge && badge.metadata && badge.metadata.level,
-      })),
+    this.trace('EMIT MESSAGE', {
       messageLength: fields.content.length,
+      hasEmotes: Object.keys(fields.emotes).length > 0,
     });
 
     this.emit('message', payload);
@@ -432,18 +739,19 @@ class Kick extends Interface {
     const accessToken = this.getConfig('accessToken');
 
     if (!accessToken) {
-      log.trace(LOG_SCOPE, 'LOAD USER FAILED', { reason: 'accessToken not set' });
+      this.trace('LOAD USER FAILED', { reason: 'accessToken not set' });
       throw new Error('accessToken not set.');
     }
 
-    log.trace(LOG_SCOPE, 'LOAD USER START', {
-      accessToken: log.redactToken(accessToken),
+    this.trace('LOAD USER START', {
+      accessToken: '[REDACTED]',
       channel: this.getConfig('channel') || null,
     });
 
     try {
       const usersResponse = await this.api('get', 'public/v1/users');
-      const users = usersResponse && usersResponse.data && usersResponse.data.data;
+      const users =
+        usersResponse && usersResponse.data && usersResponse.data.data;
       const user = Array.isArray(users) ? users[0] : users || {};
       const userId = user.user_id || user.id;
       const name = user.name || user.username;
@@ -453,11 +761,13 @@ class Kick extends Interface {
       try {
         const channelsResponse = await this.api('get', 'public/v1/channels');
         const channels =
-          channelsResponse && channelsResponse.data && channelsResponse.data.data;
+          channelsResponse &&
+          channelsResponse.data &&
+          channelsResponse.data.data;
         const channel = Array.isArray(channels) ? channels[0] : channels || {};
         slug = channel.slug || null;
       } catch (channelErr) {
-        log.trace(LOG_SCOPE, 'LOAD USER CHANNELS ERROR', {
+        this.trace('LOAD USER CHANNELS ERROR', {
           error: {
             name: channelErr && channelErr.name ? channelErr.name : 'Error',
             message:
@@ -478,13 +788,13 @@ class Kick extends Interface {
         userId: nextUserId,
       });
 
-      log.trace(LOG_SCOPE, 'LOAD USER DONE', {
+      this.trace('LOAD USER DONE', {
         channel,
         username,
         userId: nextUserId,
       });
     } catch (err) {
-      log.trace(LOG_SCOPE, 'LOAD USER ERROR', {
+      this.trace('LOAD USER ERROR', {
         error: {
           name: err && err.name ? err.name : 'Error',
           message: err && err.message ? err.message : String(err),
@@ -519,12 +829,12 @@ class Kick extends Interface {
       responseType: 'json',
     });
 
-    log.trace(LOG_SCOPE, 'SET CONFIG', {
+    this.trace('SET CONFIG', {
       channel: this.getConfig('channel') || null,
       username: this.getConfig('username') || null,
       userId: this.getConfig('userId') || null,
       chatroomId: this.getConfig('chatroomId') || null,
-      accessToken: log.redactToken(this.getConfig('accessToken')),
+      accessToken: '[REDACTED]',
       parseEmoticon: this.getConfig('parseEmoticon'),
       reconnect: this.getConfig('reconnect'),
       formatMessages: this.getConfig('formatMessages'),
@@ -548,7 +858,7 @@ class Kick extends Interface {
   checkError(error) {
     const normalized = normalizeAuthError(error);
 
-    log.trace(LOG_SCOPE, 'CHECK ERROR', {
+    this.trace('CHECK ERROR', {
       code: normalized.code,
       status: normalized.status,
       reason: normalized.reason,
@@ -556,12 +866,12 @@ class Kick extends Interface {
     });
 
     if (needsTokenRefresh('kick', error)) {
-      log.trace(LOG_SCOPE, 'EMIT refresh-token');
+      this.trace('EMIT refresh-token');
       this.emit('refresh-token', normalized);
       return;
     }
 
-    log.trace(LOG_SCOPE, 'EMIT error', {
+    this.trace('EMIT error', {
       reason: normalized.reason || 'unknown',
     });
     this.emit('error', normalized);
@@ -636,7 +946,7 @@ class Kick extends Interface {
    * @returns {Kick}
    */
   clientOn(evnt, callback) {
-    log.trace(LOG_SCOPE, 'CLIENT ON', {
+    this.trace('CLIENT ON', {
       event: evnt,
       channel: this.getConfig('channel'),
     });
@@ -663,7 +973,7 @@ class Kick extends Interface {
     const accessToken = this.getConfig('accessToken');
 
     if (!accessToken) {
-      log.trace(LOG_SCOPE, 'API FAILED', {
+      this.trace('API FAILED', {
         reason: 'accessToken not set',
         method,
         url,
@@ -672,9 +982,10 @@ class Kick extends Interface {
     }
 
     const requestUrl =
-      url + (method === 'get' ? '?' + new URLSearchParams(data).toString() : '');
+      url +
+      (method === 'get' ? '?' + new URLSearchParams(data).toString() : '');
 
-    log.trace(LOG_SCOPE, 'API REQUEST', {
+    this.trace('API REQUEST', {
       method,
       url: requestUrl,
     });
@@ -686,7 +997,7 @@ class Kick extends Interface {
         data: method === 'get' ? undefined : data,
       })
       .then((response) => {
-        log.trace(LOG_SCOPE, 'API RESPONSE', {
+        this.trace('API RESPONSE', {
           method,
           url: requestUrl,
           status: response.status || 200,
@@ -694,7 +1005,7 @@ class Kick extends Interface {
         return response;
       })
       .catch((err) => {
-        log.trace(LOG_SCOPE, 'API ERROR', {
+        this.trace('API ERROR', {
           method,
           url: requestUrl,
           status: (err && err.status) || null,
@@ -728,18 +1039,17 @@ class Kick extends Interface {
       throw new Error('chatroomId or channel is required to connect.');
     }
 
-    log.trace(LOG_SCOPE, 'RESOLVE CHATROOM START', { slug });
+    const attempt = this.connectionAttempt;
+    this.trace('RESOLVE CHATROOM START', { slug });
 
     try {
-      const response = await fetch(
-        `${KICK_CHANNEL_LOOKUP}/${encodeURIComponent(slug)}`
+      const json = await this.fetchJson(
+        `${KICK_CHANNEL_LOOKUP}/${encodeURIComponent(slug)}`,
+        { credentials: 'omit' },
+        attempt
       );
-
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-      }
-
-      const json = await response.json();
+      if (attempt && !this.isCurrent(attempt))
+        throw new Error('Kick connection cancelled.');
       const chatroomId = json && json.chatroom && json.chatroom.id;
 
       if (!chatroomId) {
@@ -747,19 +1057,18 @@ class Kick extends Interface {
       }
 
       this.setConfig({ chatroomId });
-      log.trace(LOG_SCOPE, 'RESOLVE CHATROOM DONE', { slug, chatroomId });
+      this.trace('RESOLVE CHATROOM DONE', { slug, chatroomId });
       return chatroomId;
     } catch (err) {
-      log.trace(LOG_SCOPE, 'RESOLVE CHATROOM ERROR', {
+      if (attempt && !this.isCurrent(attempt)) throw err;
+      this.trace('RESOLVE CHATROOM ERROR', {
         slug,
         error: {
           name: err && err.name ? err.name : 'Error',
           message: err && err.message ? err.message : String(err),
         },
       });
-      throw new Error(
-        `Unable to resolve Kick chatroom id for channel "${slug}". Pass chatroomId in setConfig.`
-      );
+      throw err;
     }
   }
 
@@ -775,7 +1084,11 @@ class Kick extends Interface {
     }
 
     listeners.forEach((callback) => {
-      callback(data);
+      try {
+        callback(data);
+      } catch (error) {
+        this.trace('LISTENER ERROR', { reason: 'Raw event callback threw' });
+      }
     });
   }
 
@@ -783,31 +1096,45 @@ class Kick extends Interface {
    * @param {object} payload
    */
   sendPusher(payload) {
-    if (!this.socket || this.socket.readyState !== 1) {
-      return;
+    if (!this.socket || this.socket.readyState !== 1) return false;
+    try {
+      this.socket.send(JSON.stringify(payload));
+      return true;
+    } catch (error) {
+      this.trace('SEND ERROR', { reason: 'Pusher frame could not be sent' });
+      return false;
     }
-
-    this.socket.send(JSON.stringify(payload));
   }
 
-  scheduleReconnect() {
+  scheduleReconnect(resume) {
     this.clearReconnectTimer();
     this.increaseReconnect();
+    this.reconnectCurrentInterval = Math.min(
+      this.reconnectCurrentInterval,
+      this.reconnectMaxInterval
+    );
 
-    log.trace(LOG_SCOPE, 'RECONNECT', {
+    this.trace('RECONNECT', {
       channel: this.getConfig('channel'),
       attempt: this.reconnectAttempt,
       delay: this.reconnectCurrentInterval,
     });
 
     this.reconnectTimer = setTimeout(() => {
-      this.connect().catch((err) => {
-        log.trace(LOG_SCOPE, 'RECONNECT ERROR', {
-          error: {
-            name: err && err.name ? err.name : 'Error',
-            message: err && err.message ? err.message : String(err),
-          },
+      this.reconnectTimer = null;
+      if (resume) {
+        resume();
+        return;
+      }
+      if (!this.shouldReconnect || this.intentionalDisconnect) {
+        this.trace('RECONNECT SUPPRESSED', {
+          reason: 'Reconnect disabled during backoff',
         });
+        return;
+      }
+      this.connect().catch(() => {
+        // connect() reports current failures itself. Disposed/superseded retries
+        // reject silently here instead of logging against a replacement attempt.
       });
     }, this.reconnectCurrentInterval);
   }

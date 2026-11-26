@@ -1,6 +1,6 @@
 {
   "name": "@splitmedialabs/chinterface",
-  "version": "3.0.18",
+  "version": "3.0.19",
   "description": "Universal Chat interface library for popular stream services",
   "main": "dist/chinterface.js",
   "unpkg": "dist/chinterface.umd.js",
@@ -11,7 +11,7 @@
     "format": "prettier --single-quote --tab-width 2 --write 'src/**/*.js'",
     "test:super-chat": "node test/node/youtube-super-chat.test.js",
     "test:live-events": "node test/node/youtube-live-events.test.js",
-    "test:kick": "node test/node/kick-events.test.js",
+    "test:kick": "node test/node/kick-events.test.js && node test/node/kick-connection.test.js",
     "test:token-refresh": "node test/node/token-refresh.test.js",
     "prepare": "yarn run build"
   },
@@ -38,7 +38,7 @@
     "Kick",
     "Youtube"
   ],
-  "author": "Gamecaster",
+  "author": "SplitmediaLabsLimited",
   "license": "MIT",
   "homepage": "",
   "dependencies": {

@@ -5,7 +5,11 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-export const DEFAULT_PUSHER_KEY = '32cbd69e4b950bf97679';
+// Live connections discover credentials; this default supports direct utility callers.
+export const DEFAULT_PUSHER_KEY = '34bf7a0ff419a2a775b9';
+export const DEFAULT_PUSHER_CLUSTER = 'us2';
+export const KICK_REALTIME_CONFIG =
+  'https://web.kick.com/api/v1/realtime/connection';
 export const EMOTE_CDN = 'https://files.kick.com/emotes';
 export const EMOTE_TOKEN = /\[emote:(\d+):([^\]]+)\]/g;
 export const KICK_API_BASE = 'https://api.kick.com';
@@ -22,13 +26,16 @@ export const USER_BANNED_EVENT = 'App\\Events\\UserBannedEvent';
 /** A user ban/timeout was lifted. */
 export const USER_UNBANNED_EVENT = 'App\\Events\\UserUnbannedEvent';
 /** A message was pinned in chat. */
-export const PINNED_MESSAGE_CREATED_EVENT = 'App\\Events\\PinnedMessageCreatedEvent';
+export const PINNED_MESSAGE_CREATED_EVENT =
+  'App\\Events\\PinnedMessageCreatedEvent';
 /** A pinned message was removed. */
-export const PINNED_MESSAGE_DELETED_EVENT = 'App\\Events\\PinnedMessageDeletedEvent';
+export const PINNED_MESSAGE_DELETED_EVENT =
+  'App\\Events\\PinnedMessageDeletedEvent';
 /** A user subscribed or renewed. */
 export const SUBSCRIPTION_EVENT = 'App\\Events\\SubscriptionEvent';
 /** A user gifted one or more subs. */
-export const GIFTED_SUBSCRIPTIONS_EVENT = 'App\\Events\\GiftedSubscriptionsEvent';
+export const GIFTED_SUBSCRIPTIONS_EVENT =
+  'App\\Events\\GiftedSubscriptionsEvent';
 /** Follower count / follow activity on the channel. */
 export const FOLLOWERS_UPDATED_EVENT = 'App\\Events\\FollowersUpdatedEvent';
 /** Another channel hosted this channel. */
@@ -61,8 +68,19 @@ export const KICK_PUSHER_EVENTS = {
  * @param {string} [key]
  * @return {string}
  */
-export function buildPusherUrl(key = DEFAULT_PUSHER_KEY) {
-  return `wss://ws-us2.pusher.com/app/${key}?protocol=7&client=js&version=7.6.0&flash=false`;
+export function buildPusherUrl(
+  key = DEFAULT_PUSHER_KEY,
+  cluster = DEFAULT_PUSHER_CLUSTER
+) {
+  if (
+    typeof key !== 'string' ||
+    typeof cluster !== 'string' ||
+    !/^[a-zA-Z0-9_-]+$/.test(key) ||
+    !/^[a-zA-Z0-9-]+$/.test(cluster)
+  ) {
+    throw new Error('Invalid Kick Pusher key or cluster.');
+  }
+  return `wss://ws-${cluster}.pusher.com/app/${key}?protocol=7&client=js&version=7.6.0&flash=false`;
 }
 
 /**
@@ -70,7 +88,10 @@ export function buildPusherUrl(key = DEFAULT_PUSHER_KEY) {
  * @return {boolean}
  */
 export function isPusherProtocolEvent(event) {
-  return typeof event === 'string' && event.indexOf('pusher:') === 0;
+  return (
+    typeof event === 'string' &&
+    (event.indexOf('pusher:') === 0 || event.indexOf('pusher_internal:') === 0)
+  );
 }
 
 /**
@@ -105,7 +126,7 @@ export function parsePusherFrame(raw) {
   }
 
   return {
-    event: frame.event || null,
+    event: typeof frame.event === 'string' ? frame.event : null,
     channel: frame.channel || null,
     data: data === undefined ? null : data,
   };

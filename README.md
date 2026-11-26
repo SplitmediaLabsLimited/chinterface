@@ -153,7 +153,7 @@ Kick Public API requests are Bearer-only. Do **not** pass `clientId` (there is n
 ```js
 // Kick.
 
-import chinterface from 'chinterface';
+import chinterface from '@splitmedialabs/chinterface';
 
 async function kick() {
   const kick = chinterface.service('kick');
@@ -176,11 +176,8 @@ async function kick() {
       sendAs: 'user', // Optional; 'user' (default) or 'bot'
     });
 
-    // If you do not know the username, channel or userId, make a request to loadUser(). It will set these values for you.
+    // Only needed for authenticated user information, not anonymous chat reading.
     await kick.loadUser();
-
-    // Connect to the Pusher socket.
-    await kick.connect();
 
     // To receive and listen for new, formatted messages.
     kick.on('message', (data) => {
@@ -212,6 +209,13 @@ async function kick() {
       console.log('New message', data);
     });
 
+    // Register listeners before connecting so initial messages are not missed.
+    kick.on('error', (error) => {
+      console.error('Kick connection/API error', error.message, error.code);
+    });
+    // Resolves after the selected chatroom subscription is acknowledged.
+    await kick.connect();
+
     // To send a message (POST /public/v1/chat, max 500 characters).
     kick.send('test message');
 
@@ -239,6 +243,97 @@ Requires `accessToken` only (no `clientId`). This function will NOT overwrite an
 ```
 await kick.loadUser();
 ```
+
+### Kick connection and diagnostics
+
+Since `3.0.19`, each connection asks
+`POST https://web.kick.com/api/v1/realtime/connection` for the current public
+Pusher application key and cluster, requesting the `pusher` provider. This
+replaces the retired application that returned code `4001` in
+[Broadcaster #818](https://github.com/SplitmediaLabsLimited/Broadcaster/issues/818).
+If discovery cannot be fetched or decoded (for example CORS, HTTP/network
+failure, a timeout or invalid JSON),
+Chinterface logs `DISCOVERY ERROR` with `usingFallback: true` and uses the built-in
+public configuration verified on 26 November 2026. This fallback can itself
+become outdated; a `4001` failure includes the server reason and needs updated
+configuration. A successfully decoded response that lacks usable Pusher
+credentials (including an unsupported provider) fails explicitly without fallback.
+There is no XBC/Kick client secret or new OAuth scope involved in chat reading.
+
+Optional advanced settings in `setConfig`:
+
+- `pusherKey`: explicit public application key; skips discovery.
+- `pusherCluster`: optional cluster override. With an explicit key, defaults to
+  `us2`; otherwise uses the discovered cluster (or the fallback's `us2`).
+- `connectionTimeout`: milliseconds per lookup/discovery, socket handshake and
+  subscription stage; default `15000`.
+
+`connect()` resolves and emits `connected` only after acknowledgement for
+`chatrooms.<id>.v2`. Missing `channel`/`chatroomId` rejects configuration validation
+without emitting `error`. Failures after validation emit `error` with available
+`code`, `status`, `message` and `retryable` fields. With automatic reconnect
+enabled, recoverable startup failures keep the original `connect()` promise
+pending through backoff/retry until subscription succeeds. Each request,
+handshake and subscription attempt remains bounded by `connectionTimeout`.
+Terminal failures, failures with `reconnect: false`, and disposal reject that
+promise. This preserves Kick Chat Viewer's startup ownership: a temporary drop
+before subscription must not cause it to dispose the service and cancel retries. Socket failures do
+not emit `refresh-token`; the existing authenticated API's token-refresh handling
+is unchanged. Pusher `4000-4099` and subscription rejection stop retries with the
+same parameters. Recoverable failures use backoff and rediscover/resubscribe;
+`reconnect: false` disables this. `disconnect()` cancels pending startup and
+clears owned timers/socket callbacks; callers should handle a pending
+`connect()` rejection when disposing.
+
+Build and automated checks for this change:
+
+```sh
+yarn build
+yarn test:kick
+yarn test:token-refresh
+yarn test:super-chat
+yarn test:live-events
+```
+
+With the viewer's Node 24 toolchain, the optional integration check reads its
+existing logger/transform and connection owner without changing the viewer checkout:
+
+```sh
+node test/node/kick-viewer-logging.test.js /path/to/kick-chat
+```
+
+It exercises the candidate modern bundle through the actual viewer logging
+adapter and startup/disposal contract using synthetic socket data. This is not
+a live viewer runtime test.
+
+Kick diagnostics use stable `[KICK ...]` labels and metadata including
+`attemptId`, `stage` and `elapsedMs`. Important labels include `RESOLVE CHATROOM
+START/DONE/ERROR`, `DISCOVERY START/DONE/ERROR`, `CONNECT`, `SOCKET OPEN`,
+`HANDSHAKE DONE`, `SUBSCRIBE`, `CONNECTED`, `FRAME RECEIVED/ERROR`, `EMIT MESSAGE`,
+`MESSAGE ERROR`, `SOCKET ERROR`, `CONNECT ERROR`, `DISCONNECTED`, `RECONNECT`,
+`RECONNECT SUPPRESSED` and `DISCONNECT`. Failures retain available HTTP/Pusher
+codes, sanitized reasons and retry information. Browser WebSocket errors may
+provide no further cause. Logs omit tokens, authorization/cookies and message
+bodies; repeated malformed-frame/message errors are summarized on the first
+occurrence and every 100 occurrences per connection attempt. Logging failures
+cannot interrupt delivery.
+
+In Kick Chat Viewer these labels flow through its existing adapter under
+`[KICK CHAT VIEWER] [CHINTERFACE]` in the viewer console/Broadcaster session
+logs. The viewer's existing enhanced logging (`DevDebug` equal to `1`) enables
+routine connection/message traces; failures and abnormal closes remain visible
+when it is off. In a standalone browser consumer, `window.DEBUGLOG = true`
+enables the standard Chinterface logger. `error` events and rejected promises
+remain available independently of the logging flag.
+
+For pre-publication testing, build Chinterface with `yarn build`, then copy
+`dist/` contents into the viewer's
+`node_modules/@splitmedialabs/chinterface/dist/`. Rebuild/reload the viewer to
+consume the copied bundle. Nico performs the manual live test: successive
+messages appear on Kick and in the viewer, recovery/cleanup work, and the new
+traces appear with enhanced logging enabled. This local copy does not change
+its dependency manifest or lockfile. Update the consumer dependency only after
+the fixed scoped package has been published.
 
 ### Accessing Kick chatroom events
 
